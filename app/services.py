@@ -136,8 +136,9 @@ def _insert_variants(
 ) -> None:
     conn.executemany(
         "INSERT INTO sample_variants "
-        "(sample_id, pos, ref, alt, gt, kind, orig_pos, orig_ref, orig_alt) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(sample_id, pos, ref, alt, gt, kind, copies, "
+        " orig_pos, orig_ref, orig_alt, orig_line) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 sample_id,
@@ -146,9 +147,11 @@ def _insert_variants(
                 v["alt"],
                 v["gt"],
                 v["kind"],
+                v["copies"],
                 v["orig_pos"],
                 v["orig_ref"],
                 v["orig_alt"],
+                v["orig_line"],
             )
             for v in variants
         ],
@@ -187,6 +190,9 @@ def get_dashboard() -> dict:
             "SELECT s.*, (SELECT COUNT(*) FROM sample_variants v WHERE v.sample_id=s.id) "
             "AS variant_count FROM samples s ORDER BY s.name"
         ).fetchall()
+        # sample_variants 只保存 GT 指到的（检出的）变异，因此汇总天然只统计
+        # GT 检出的变异；同一变异即使有两个拷贝，COUNT(DISTINCT sample_id)
+        # 也只计一个样本。
         variants = conn.execute(
             "SELECT v.pos, v.ref, v.alt, v.kind, COUNT(DISTINCT v.sample_id) AS n_samples "
             "FROM sample_variants v "
@@ -204,6 +210,11 @@ def get_dashboard() -> dict:
 
 
 def get_variant_detail(pos: int, ref: str, alt: str) -> dict | None:
+    """变异详情：只读入库数据，且只取当前参考版本下有效样本的记录。
+
+    每个样本除原始 POS/REF/ALT 列表/GT 外，还带出同一原始行经 GT 检出的
+    全部规范变异及拷贝数（同一行的多个 ALT 可能归一化到不同位点）。
+    """
     with read_tx() as conn:
         current = conn.execute(
             "SELECT id FROM reference_sequences ORDER BY id DESC LIMIT 1"
@@ -211,7 +222,8 @@ def get_variant_detail(pos: int, ref: str, alt: str) -> dict | None:
         if current is None:
             return None
         rows = conn.execute(
-            "SELECT s.name AS sample, v.gt, v.orig_pos, v.orig_ref, v.orig_alt, v.kind "
+            "SELECT s.id AS sample_id, s.name AS sample, v.gt, v.kind, v.copies, "
+            "v.orig_pos, v.orig_ref, v.orig_alt, v.orig_line "
             "FROM sample_variants v "
             "JOIN samples s ON s.id = v.sample_id "
             "WHERE v.pos=? AND v.ref=? AND v.alt=? "
@@ -221,4 +233,24 @@ def get_variant_detail(pos: int, ref: str, alt: str) -> dict | None:
         ).fetchall()
         if not rows:
             return None
-        return {"pos": pos, "ref": ref, "alt": alt, "rows": rows}
+        detail_rows = []
+        for r in rows:
+            detected = conn.execute(
+                "SELECT pos, ref, alt, kind, copies FROM sample_variants "
+                "WHERE sample_id=? AND orig_line=? "
+                "ORDER BY pos, ref, alt",
+                (r["sample_id"], r["orig_line"]),
+            ).fetchall()
+            detail_rows.append(
+                {
+                    "sample": r["sample"],
+                    "gt": r["gt"],
+                    "kind": r["kind"],
+                    "copies": r["copies"],
+                    "orig_pos": r["orig_pos"],
+                    "orig_ref": r["orig_ref"],
+                    "orig_alt": r["orig_alt"],
+                    "detected": [dict(d) for d in detected],
+                }
+            )
+        return {"pos": pos, "ref": ref, "alt": alt, "rows": detail_rows}

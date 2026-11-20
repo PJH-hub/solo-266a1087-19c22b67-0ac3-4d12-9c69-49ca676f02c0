@@ -5,6 +5,12 @@
   * 带锚碱基的纯插入：len(REF)==1 且 len(ALT)>=2，且 ALT[0] == REF
   * 带锚碱基的纯缺失：len(REF)>=2 且 len(ALT)==1，且 REF[0] == ALT
 
+一行 TSV 可含多个 ALT（逗号分隔，按书写顺序从 1 编号，0 表示 REF）：
+  * 每个 ALT 都按上述单 ALT 规则校验并归一化，同一行的规范变异须互异；
+  * 多 ALT 行的 GT 为两个用 / 隔开的有效编号（至少一个非零），
+    只有 GT 指到的 ALT 视为「检出」，如 1/2 表示检出第 1、2 个 ALT；
+  * 单 ALT 行保持旧规则：GT 仅允许 0/1 或 1/1。
+
 归一化采用经典 left-align 流程（与 bcftools norm / vt normalize 等价）：
   1. 不断去掉两个等位基因相同的末尾碱基；
   2. 无法去尾时，把事件整体左移一位，在两个等位基因前补参考前缀碱基；
@@ -16,7 +22,7 @@
 from __future__ import annotations
 
 ACGT = frozenset("ACGT")
-VALID_GTS = ("0/1", "1/1")
+VALID_GTS = ("0/1", "1/1")  # 单 ALT 行的合法 GT（保持旧行为）
 MAX_NAME_LEN = 128
 
 
@@ -61,6 +67,8 @@ def parse_tsv(raw: bytes | str) -> list[dict]:
 
     可选首行表头（首列不是整数即视为表头）。空行跳过。
     每行必须恰好 4 列：POS(1-based)、REF、ALT、GT。
+    ALT 列可含多个等位基因（逗号分隔），此处保留原始字符串，
+    拆分与校验在 validate_and_normalize 中完成。
     """
     text = _decode(raw)
     rows: list[dict] = []
@@ -85,29 +93,38 @@ def parse_tsv(raw: bytes | str) -> list[dict]:
 
 
 def validate_and_normalize(rows: list[dict], ref_seq: str) -> list[dict]:
-    """逐行核对 REF、校验类型并左对齐归一化。
+    """逐行核对 REF、校验每个 ALT 并左对齐归一化。
 
-    归一化后若同一样本出现重复变异（同一规范坐标），整份文件拒绝。
-    返回 [{pos, ref, alt, gt, orig_pos, orig_ref, orig_alt, kind}, ...]。
+    一行可含多个 ALT（逗号分隔，从 1 编号，0 表示 REF）：
+      * 每个 ALT 都按原规则校验并归一化，同一行的规范变异须互异；
+      * 只有 GT 指到的 ALT 视为「检出」并入库，携带拷贝数（1 或 2）；
+      * 同一样本重复检出同一规范变异（同一规范坐标）-> 整份文件拒绝。
+    返回 [{pos, ref, alt, gt, kind, copies,
+           orig_pos, orig_ref, orig_alt, orig_line}, ...]。
     """
     genome_len = len(ref_seq)
-    seen: dict[tuple, int] = {}
+    seen: dict[tuple, int] = {}  # 已检出的规范键 -> 首次出现的行号
     result: list[dict] = []
 
     for row in rows:
         lineno = row["lineno"]
-        pos, ref, alt, gt = row["pos"], row["ref"], row["alt"], row["gt"]
+        pos, ref, alt_field, gt = row["pos"], row["ref"], row["alt"], row["gt"]
 
-        if not ref or not alt:
+        if not ref or not alt_field:
             raise ValidationError(f"第 {lineno} 行：REF/ALT 不能为空。")
-        if set(ref) - ACGT or set(alt) - ACGT:
-            raise ValidationError(f"第 {lineno} 行：REF/ALT 只允许大写 A/C/G/T。")
-        if gt not in VALID_GTS:
-            raise ValidationError(f"第 {lineno} 行：GT 只允许 0/1 或 1/1，收到 '{gt}'。")
+        if set(ref) - ACGT:
+            raise ValidationError(f"第 {lineno} 行：REF 只允许大写 A/C/G/T。")
+        alts = alt_field.split(",")
+        if any(not a for a in alts):
+            raise ValidationError(
+                f"第 {lineno} 行：ALT 列表中存在空等位基因（多个 ALT 用逗号分隔）。"
+            )
+        if any(set(a) - ACGT for a in alts):
+            raise ValidationError(f"第 {lineno} 行：ALT 只允许大写 A/C/G/T。")
         if pos < 1:
             raise ValidationError(f"第 {lineno} 行：POS 必须从 1 开始计数。")
 
-        kind = _classify(ref, alt, lineno)
+        copies_by_alt = _parse_gt(gt, len(alts), lineno)
 
         end = pos + len(ref) - 1
         if end > genome_len:
@@ -120,32 +137,56 @@ def validate_and_normalize(rows: list[dict], ref_seq: str) -> list[dict]:
                 f"第 {lineno} 行：REF 核对失败，参考序列 {pos}-{end} 位为 '{actual}'，上传为 '{ref}'。"
             )
 
-        if kind == "INS" and alt[0] != ref:
-            raise ValidationError(f"第 {lineno} 行：插入的锚碱基必须与 REF 相同。")
-        if kind == "DEL" and ref[0] != alt:
-            raise ValidationError(f"第 {lineno} 行：缺失的锚碱基必须与 ALT 相同。")
-
-        npos, nref, nalt = normalize_variant(pos, ref, alt, ref_seq)
-        key = (npos, nref, nalt)
-        if key in seen:
-            raise ValidationError(
-                f"第 {lineno} 行：归一化后与第 {seen[key]} 行为同一变异 "
-                f"({npos}:{nref}>{nalt})，同一样本不允许重复变异，整份文件已拒绝。"
+        # 每个 ALT（无论是否被 GT 指到）都按原规则校验并归一化；
+        # 同一行的规范变异须互异。
+        canonical: list[dict] = []
+        row_keys: set[tuple] = set()
+        for idx, alt in enumerate(alts, start=1):
+            where = (
+                f"第 {lineno} 行"
+                if len(alts) == 1
+                else f"第 {lineno} 行第 {idx} 个 ALT"
             )
-        seen[key] = lineno
+            kind = _classify(ref, alt, where)
+            if kind == "INS" and alt[0] != ref:
+                raise ValidationError(f"{where}：插入的锚碱基必须与 REF 相同。")
+            if kind == "DEL" and ref[0] != alt:
+                raise ValidationError(f"{where}：缺失的锚碱基必须与 ALT 相同。")
+            key = normalize_variant(pos, ref, alt, ref_seq)
+            if key in row_keys:
+                raise ValidationError(
+                    f"第 {lineno} 行：多个 ALT 归一化后为同一规范变异 "
+                    f"({key[0]}:{key[1]}>{key[2]})，同一行的规范变异须互异，整份文件已拒绝。"
+                )
+            row_keys.add(key)
+            canonical.append({"idx": idx, "kind": kind, "key": key})
 
-        result.append(
-            {
-                "pos": npos,
-                "ref": nref,
-                "alt": nalt,
-                "gt": gt,
-                "kind": kind,
-                "orig_pos": pos,
-                "orig_ref": ref,
-                "orig_alt": alt,
-            }
-        )
+        # 只检出 GT 指到的变异；同一样本内不得重复检出同一规范变异
+        for item in canonical:
+            idx = item["idx"]
+            if idx not in copies_by_alt:
+                continue
+            npos, nref, nalt = item["key"]
+            if item["key"] in seen:
+                raise ValidationError(
+                    f"第 {lineno} 行：归一化后与第 {seen[item['key']]} 行为同一变异 "
+                    f"({npos}:{nref}>{nalt})，同一样本不允许重复变异，整份文件已拒绝。"
+                )
+            seen[item["key"]] = lineno
+            result.append(
+                {
+                    "pos": npos,
+                    "ref": nref,
+                    "alt": nalt,
+                    "gt": gt,
+                    "kind": item["kind"],
+                    "copies": copies_by_alt[idx],
+                    "orig_pos": pos,
+                    "orig_ref": ref,
+                    "orig_alt": alt_field,
+                    "orig_line": lineno,
+                }
+            )
     return result
 
 
@@ -194,17 +235,52 @@ def normalize_variant(pos: int, ref: str, alt: str, genome: str) -> tuple[int, s
 # --------------------------------------------------------------------------- #
 # 内部工具
 # --------------------------------------------------------------------------- #
-def _classify(ref: str, alt: str, lineno: int) -> str:
+def _parse_gt(gt: str, n_alts: int, lineno: int) -> dict[int, int]:
+    """校验 GT 并返回 {ALT 编号: 拷贝数}（仅含被 GT 指到的 ALT）。
+
+    单 ALT 行保持旧规则：仅允许 0/1 或 1/1；
+    多 ALT 行：两个用 / 隔开的有效编号（0 表示 REF，1..N 对应各 ALT），
+    至少一个非零；同一编号出现两次即该 ALT 检出两个拷贝。
+    """
+    if n_alts == 1:
+        if gt not in VALID_GTS:
+            raise ValidationError(f"第 {lineno} 行：GT 只允许 0/1 或 1/1，收到 '{gt}'。")
+        return {1: 2 if gt == "1/1" else 1}
+
+    parts = gt.split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValidationError(
+            f"第 {lineno} 行：多 ALT 行的 GT 必须是两个用 / 隔开的编号"
+            f"（0 表示 REF，1-{n_alts} 对应各 ALT），收到 '{gt}'。"
+        )
+    a, b = int(parts[0]), int(parts[1])
+    if a > n_alts or b > n_alts:
+        raise ValidationError(
+            f"第 {lineno} 行：GT 编号超出范围，本行共 {n_alts} 个 ALT"
+            f"（0 表示 REF，1-{n_alts} 为有效编号），收到 '{gt}'。"
+        )
+    if a == 0 and b == 0:
+        raise ValidationError(
+            f"第 {lineno} 行：GT 的两个编号不能都为 0（至少一个非零），收到 '{gt}'。"
+        )
+    copies: dict[int, int] = {}
+    for i in (a, b):
+        if i:
+            copies[i] = copies.get(i, 0) + 1
+    return copies
+
+
+def _classify(ref: str, alt: str, where: str) -> str:
     if len(ref) == 1 and len(alt) == 1:
         if ref == alt:
-            raise ValidationError(f"第 {lineno} 行：REF 与 ALT 相同，不是变异。")
+            raise ValidationError(f"{where}：REF 与 ALT 相同，不是变异。")
         return "SNP"
     if len(ref) == 1 and len(alt) >= 2:
         return "INS"
     if len(ref) >= 2 and len(alt) == 1:
         return "DEL"
     raise ValidationError(
-        f"第 {lineno} 行：仅支持单碱基替换、带锚碱基的纯插入或纯缺失；"
+        f"{where}：仅支持单碱基替换、带锚碱基的纯插入或纯缺失；"
         f"收到 REF='{ref}' ALT='{alt}'。"
     )
 

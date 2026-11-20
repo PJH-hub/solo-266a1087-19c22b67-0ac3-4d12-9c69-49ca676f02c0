@@ -36,8 +36,16 @@ class ConcurrencyTest(unittest.TestCase):
         with self.app.app_context():
             services.upload_reference(REF_V1)
 
+        stop = threading.Event()
+
         def upload_samples():
-            for i in range(15):
+            # 持续上传直到参考轮换结束且至少出现一次预期拒绝：
+            # V3 第 1 位是 A，此后 "1 G C" 必然 REF 不符而被拒绝，
+            # 因此该循环必然终止且 expected_rejections > 0（消除时序偶发）。
+            i = 0
+            while i < 2000:  # 安全上限，避免异常情况下死循环
+                if stop.is_set() and self.expected_rejections > 0:
+                    break
                 name = f"S{i % 6}"  # 含同名重传
                 gt = "1/1" if i % 2 else "0/1"
                 try:
@@ -49,14 +57,17 @@ class ConcurrencyTest(unittest.TestCase):
                     self.expected_rejections += 1
                 except Exception as exc:
                     self.errors.append(exc)
+                i += 1
 
         def rotate_references():
-            for ref in REFS[1:]:
-                try:
+            try:
+                for ref in REFS[1:]:
                     with self.app.app_context():
                         services.upload_reference(ref)
-                except Exception as exc:
-                    self.errors.append(exc)
+            except Exception as exc:
+                self.errors.append(exc)
+            finally:
+                stop.set()
 
         def reader():
             for _ in range(40):

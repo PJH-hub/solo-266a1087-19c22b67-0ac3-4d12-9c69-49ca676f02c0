@@ -24,7 +24,11 @@
 
 <section class="card">
   <h2>上传样本 TSV</h2>
-  <p class="hint">列：<code>POS（从 1 计数）&nbsp;REF&nbsp;ALT&nbsp;GT</code>，Tab 分隔，可带表头。同名样本重传会替换旧版。</p>
+  <p class="hint">列：<code>POS（从 1 计数）&nbsp;REF&nbsp;ALT&nbsp;GT</code>，Tab 分隔，可带表头。同名样本重传会替换旧版。<br>
+    ALT 可用逗号分隔多个等位基因（按书写顺序从 1 编号，0 表示 REF）；多 ALT 行的 GT 填两个用
+    <code>/</code> 隔开的有效编号且至少一个非零（如 <code>1/2</code> 表示检出第 1、2 个 ALT），
+    单 ALT 行 GT 仍为 <code>0/1</code> 或 <code>1/1</code>。每个 ALT 都校验并归一化，
+    同一行的规范变异须互异；只统计 GT 指到的变异。</p>
   <form method="post" action="{{ url_for('upload_sample') }}" enctype="multipart/form-data" class="upload">
     <input type="text" name="name" placeholder="样本名称，如 S1" maxlength="128" required>
     <input type="file" name="sample" accept=".tsv,.txt,text/tab-separated-values" required>
@@ -75,7 +79,8 @@
 
 <section class="card">
   <h2>规范变异汇总</h2>
-  <p class="hint">按参考左对齐去冗余后的规范坐标；仅统计当前参考下有效样本，点击变异查看各样本基因型与原始位点。</p>
+  <p class="hint">按参考左对齐去冗余后的规范坐标；仅统计当前参考下有效样本经 GT 检出的变异
+    （同一变异两个拷贝只计一个样本），点击变异查看各样本基因型、原始位点与同行检出的其他变异。</p>
   {% if variants %}
   <table>
     <thead><tr><th>规范位点</th><th>REF</th><th>ALT</th><th>类型</th><th>检出样本数</th><th></th></tr></thead>

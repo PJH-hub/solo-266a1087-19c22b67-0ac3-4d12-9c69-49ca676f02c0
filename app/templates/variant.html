@@ -4,10 +4,15 @@
 <section class="card">
   <p><a href="{{ url_for('index') }}">← 返回汇总</a></p>
   <h2>规范变异 {{ variant.pos }} : {{ variant.ref }} → {{ variant.alt }}</h2>
-  <p class="hint">共 {{ variant.rows|length }} 个样本检出；下表保留每份 TSV 中书写的原始位点与等位基因。</p>
+  <p class="hint">共 {{ variant.rows|length }} 个样本检出（同一变异两个拷贝只计一个样本）。
+    下表来自入库记录：每份 TSV 中书写的原始位点、ALT 列表与 GT，
+    以及同一原始行经 GT 检出的全部规范变异和拷贝数（同一行的多个 ALT 可能归一化到不同位点）。</p>
   <table>
     <thead>
-      <tr><th>样本</th><th>基因型 (GT)</th><th>原始 POS</th><th>原始 REF</th><th>原始 ALT</th></tr>
+      <tr>
+        <th>样本</th><th>基因型 (GT)</th><th>原始 POS</th><th>原始 REF</th><th>原始 ALT 列表</th>
+        <th>本行检出的规范变异（拷贝数）</th>
+      </tr>
     </thead>
     <tbody>
     {% for r in variant.rows %}
@@ -17,6 +22,17 @@
         <td>{{ r.orig_pos }}</td>
         <td class="mono">{{ r.orig_ref }}</td>
         <td class="mono">{{ r.orig_alt }}</td>
+        <td class="detected">
+          {% for d in r.detected %}
+            {% if d.pos == variant.pos and d.ref == variant.ref and d.alt == variant.alt %}
+              <span class="tag tag-current">{{ d.pos }}:{{ d.ref }}&gt;{{ d.alt }} ×{{ d.copies }}（本变异）</span>
+            {% else %}
+              <a class="tag tag-linked"
+                 href="{{ url_for('variant_detail', pos=d.pos, alleles=d.ref ~ '>' ~ d.alt) }}"
+                 title="查看该规范变异详情">{{ d.pos }}:{{ d.ref }}&gt;{{ d.alt }} ×{{ d.copies }}</a>
+            {% endif %}
+          {% endfor %}
+        </td>
       </tr>
     {% endfor %}
     </tbody>

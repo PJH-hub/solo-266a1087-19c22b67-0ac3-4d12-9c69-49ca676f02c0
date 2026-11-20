@@ -90,9 +90,11 @@ CREATE TABLE IF NOT EXISTS sample_variants (
     alt           TEXT NOT NULL,
     gt            TEXT NOT NULL,
     kind          TEXT NOT NULL,
+    copies        INTEGER NOT NULL DEFAULT 1,
     orig_pos      INTEGER NOT NULL,
     orig_ref      TEXT NOT NULL,
-    orig_alt      TEXT NOT NULL
+    orig_alt      TEXT NOT NULL,
+    orig_line     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_variant_canonical
@@ -101,10 +103,34 @@ CREATE INDEX IF NOT EXISTS idx_variant_sample ON sample_variants(sample_id);
 """
 
 
+def _migrate_sample_variants(conn: sqlite3.Connection) -> None:
+    """旧库就地升级：为多 ALT 支持补充 copies / orig_line 列并回填。
+
+    旧库中每行对应单 ALT 文件的一条记录：
+      * GT 1/1 视为同一变异检出两个拷贝，其余一个拷贝；
+      * 一条记录独占一个原始行，用自增 id 作为 orig_line 分组键，
+        保证详情页「同一原始行」分组对旧数据依然正确。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(sample_variants)")}
+    if "copies" not in cols:
+        conn.execute(
+            "ALTER TABLE sample_variants "
+            "ADD COLUMN copies INTEGER NOT NULL DEFAULT 1"
+        )
+        conn.execute("UPDATE sample_variants SET copies=2 WHERE gt='1/1'")
+    if "orig_line" not in cols:
+        conn.execute(
+            "ALTER TABLE sample_variants "
+            "ADD COLUMN orig_line INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute("UPDATE sample_variants SET orig_line=id WHERE orig_line=0")
+
+
 def init_db(app: Flask) -> None:
     conn = sqlite3.connect(app.config["DATABASE"])
     try:
         conn.executescript(SCHEMA)
+        _migrate_sample_variants(conn)
         conn.commit()
     finally:
         conn.close()

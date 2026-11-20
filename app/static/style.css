@@ -93,6 +93,13 @@ tbody tr:hover { background: #f8fafc; }
 .tag-stale { background: var(--stale-bg); color: #374151; }
 .tag-kind { background: #dbeafe; color: #1d4ed8; }
 
+.detected { line-height: 2; }
+.tag-current { background: var(--ok-bg); color: var(--ok); }
+.tag-linked {
+  background: #eef2ff; color: var(--accent); text-decoration: none;
+}
+.tag-linked:hover { background: #dbeafe; text-decoration: underline; }
+
 .detail-link { color: var(--accent); text-decoration: none; font-size: 13px; }
 .detail-link:hover { text-decoration: underline; }
 

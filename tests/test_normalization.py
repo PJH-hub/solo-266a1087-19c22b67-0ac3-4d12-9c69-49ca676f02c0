@@ -279,5 +279,103 @@ class BatchValidationTest(unittest.TestCase):
             validate_and_normalize(rows, self.GENOME)
 
 
+class MultiAltTest(unittest.TestCase):
+    """多 ALT 行：逗号分隔、从 1 编号、0 表示 REF；GT 指到的 ALT 才算检出。"""
+
+    # 位置:      1 2 3 4 5 6 7 8 9 0 1
+    GENOME = "G C T T T G C A C G T".replace(" ", "")  # GCTTTGCACGT
+
+    def _row(self, pos, ref, alt, gt, lineno=1):
+        return {"lineno": lineno, "pos": pos, "ref": ref, "alt": alt, "gt": gt}
+
+    def test_gt_1_2_detects_first_and_second_alt(self):
+        # ALT1 (3,T,TT) -> 规范 (2,C,CT)；ALT2 (3,T,TC) -> (3,T,TC)
+        out = validate_and_normalize([self._row(3, "T", "TT,TC", "1/2")], self.GENOME)
+        self.assertEqual(len(out), 2)
+        by_key = {(o["pos"], o["ref"], o["alt"]): o for o in out}
+        self.assertEqual(set(by_key), {(2, "C", "CT"), (3, "T", "TC")})
+        self.assertEqual(by_key[(2, "C", "CT")]["copies"], 1)
+        self.assertEqual(by_key[(3, "T", "TC")]["copies"], 1)
+        # 每条检出记录都保留原始行的 POS/REF/ALT 列表/GT 与行号
+        for o in out:
+            self.assertEqual(o["orig_pos"], 3)
+            self.assertEqual(o["orig_ref"], "T")
+            self.assertEqual(o["orig_alt"], "TT,TC")
+            self.assertEqual(o["gt"], "1/2")
+            self.assertEqual(o["orig_line"], 1)
+
+    def test_homozygous_alt_counts_two_copies(self):
+        out = validate_and_normalize([self._row(3, "T", "TT,TC", "1/1")], self.GENOME)
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]["pos"], out[0]["ref"], out[0]["alt"]), (2, "C", "CT"))
+        self.assertEqual(out[0]["copies"], 2)
+
+    def test_gt_zero_two_detects_only_second_alt(self):
+        out = validate_and_normalize([self._row(8, "A", "C,G", "0/2")], self.GENOME)
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]["pos"], out[0]["ref"], out[0]["alt"]), (8, "A", "G"))
+        self.assertEqual(out[0]["copies"], 1)
+
+    def test_multi_alt_gt_validation(self):
+        for bad in ("0/0", "1/3", "3/1", "1/2/3", "1", "a/b", "1|2", "1.5/2", "", "/"):
+            with self.assertRaises(ValidationError, msg=f"GT={bad!r}"):
+                validate_and_normalize([self._row(8, "A", "C,G", bad)], self.GENOME)
+        # 两个有效编号、至少一个非零即可（顺序不限、可相同）
+        for good in ("0/1", "1/0", "0/2", "2/0", "1/1", "2/2", "1/2", "2/1"):
+            out = validate_and_normalize([self._row(8, "A", "C,G", good)], self.GENOME)
+            self.assertGreaterEqual(len(out), 1, msg=f"GT={good!r}")
+
+    def test_single_alt_gt_rule_unchanged(self):
+        # 旧单 ALT 文件行为不变：仍只允许 0/1、1/1
+        for bad in ("1/0", "0/0", "0/2", "2/2", "1/2"):
+            with self.assertRaises(ValidationError, msg=f"GT={bad!r}"):
+                validate_and_normalize([self._row(8, "A", "C", bad)], self.GENOME)
+        out = validate_and_normalize([self._row(8, "A", "C", "1/1")], self.GENOME)
+        self.assertEqual(out[0]["copies"], 2)
+
+    def test_same_row_alts_must_normalize_distinct(self):
+        # 同一行的规范变异须互异（即使 GT 只指到其中一个 ALT）
+        with self.assertRaises(ValidationError) as ctx:
+            validate_and_normalize([self._row(3, "T", "TT,TT", "0/1")], self.GENOME)
+        self.assertIn("互异", str(ctx.exception))
+
+    def test_non_referenced_alt_still_validated(self):
+        # 未被 GT 指到的 ALT 也要按原规则校验并归一化
+        with self.assertRaises(ValidationError):
+            # 第 2 个 ALT 插入锚碱基与 REF 不符
+            validate_and_normalize([self._row(1, "G", "C,TA", "0/1")], self.GENOME)
+        with self.assertRaises(ValidationError):
+            # 第 2 个 ALT 含非法字符
+            validate_and_normalize([self._row(8, "A", "C,N", "0/1")], self.GENOME)
+        with self.assertRaises(ValidationError):
+            # 第 2 个 ALT 与 REF 相同，不是变异
+            validate_and_normalize([self._row(8, "A", "C,A", "0/1")], self.GENOME)
+
+    def test_cross_row_duplicate_detection_rejected(self):
+        rows = [
+            self._row(3, "T", "TT", "0/1", lineno=1),
+            # 第 2 行第 1 个 ALT 归一化后与第 1 行是同一规范变异
+            self._row(5, "T", "TT,TC", "0/1", lineno=2),
+        ]
+        with self.assertRaises(ValidationError) as ctx:
+            validate_and_normalize(rows, self.GENOME)
+        self.assertIn("同一变异", str(ctx.exception))
+
+    def test_non_detected_alt_no_cross_row_conflict(self):
+        # 未被 GT 指到的 ALT 不参与「重复检出」判定
+        rows = [
+            self._row(3, "T", "TT,TC", "0/2", lineno=1),  # 只检出 (3,T,TC)
+            self._row(5, "T", "TT", "0/1", lineno=2),      # 检出 (2,C,CT)
+        ]
+        out = validate_and_normalize(rows, self.GENOME)
+        keys = {(o["pos"], o["ref"], o["alt"]) for o in out}
+        self.assertEqual(keys, {(3, "T", "TC"), (2, "C", "CT")})
+
+    def test_alt_list_format_errors(self):
+        for bad_alt in ("", "C,", ",C", "C,,G", ","):
+            with self.assertRaises(ValidationError, msg=f"ALT={bad_alt!r}"):
+                validate_and_normalize([self._row(8, "A", bad_alt, "0/1")], self.GENOME)
+
+
 if __name__ == "__main__":
     unittest.main()
